@@ -149,6 +149,9 @@ class EEGSession:
     policy_links: list[dict]           # 医保政策联动推荐
     summary: str                       # 总体评估
     waveform: list[dict]               # 降采样波形数据（前端可视化用）
+    # v2.2 新增：真实设备/文件导入的溯源信息
+    source: str = "synthetic"          # synthetic / device / file
+    device_info: dict = field(default_factory=dict)  # 设备信息（来源、质量等）
 
     def to_dict(self) -> dict:
         return {
@@ -167,6 +170,8 @@ class EEGSession:
             "policy_links": self.policy_links,
             "summary": self.summary,
             "waveform": self.waveform,
+            "source": self.source,
+            "device_info": self.device_info,
         }
 
 
@@ -634,6 +639,108 @@ def assess_session(
         summary=summary,
         waveform=waveform,
     )
+
+
+def assess_real_session(
+    user_id: str,
+    signals: list[np.ndarray],
+    channels: list[str],
+    sample_rate: int,
+    mental_state: str = "auto",
+    user_profile: dict | None = None,
+    device_info: dict | None = None,
+) -> EEGSession:
+    """真实 EEG 信号评估主入口（v2.2 新增）。
+
+    与 assess_session 的区别：跳过合成信号生成，直接使用传入的真实信号，
+    后续的频域分析、指标计算、预警、政策联动逻辑完全复用。
+
+    Args:
+        user_id: 用户 ID
+        signals: 多通道真实 EEG 信号（每个 ndarray 是一个通道）
+        channels: 通道名列表
+        sample_rate: 采样率（Hz）
+        mental_state: 心理状态标签（用于结果标注，"auto" 则根据信号推断）
+        user_profile: 用户画像
+        device_info: 设备信息（来源、设备名、信号质量等）
+
+    Returns:
+        EEGSession 完整评估结果（source="device" 或 "file"）
+    """
+    # auto 模式：根据信号特征推断心理状态
+    if mental_state == "auto" or mental_state not in MENTAL_STATES:
+        # 先做频域分析，根据 α/β 比值推断
+        _, avg_powers = extract_band_powers(signals, sample_rate)
+        alpha = avg_powers.get("alpha", 0)
+        beta = avg_powers.get("beta", 0)
+        theta = avg_powers.get("theta", 0)
+        delta = avg_powers.get("delta", 0)
+
+        # 简单推断规则
+        if alpha > beta * 1.5:
+            mental_state = "relaxed"
+        elif beta > alpha * 1.5:
+            mental_state = "stressed"
+        elif theta > alpha:
+            mental_state = "fatigued"
+        elif delta > alpha:
+            mental_state = "sleep_deprived"
+        else:
+            mental_state = "focused"
+        logger.info("自动推断心理状态: %s (α=%.2f β=%.2f θ=%.2f δ=%.2f)",
+                    mental_state, alpha, beta, theta, delta)
+
+    state_meta = MENTAL_STATES[mental_state]
+
+    # 2. 频域特征提取（复用已有逻辑）
+    band_powers, avg_powers = extract_band_powers(signals, sample_rate)
+
+    # 3. 健康指标计算
+    metrics = compute_health_metrics(avg_powers)
+
+    # 4. 异常预警
+    alerts = scan_eeg_alerts(metrics, user_profile)
+
+    # 5. 医保政策联动
+    policy_links = link_to_policies(metrics, user_profile)
+
+    # 6. 降采样波形
+    waveform = _downsample_waveform(signals, channels, target_points=128)
+
+    # 7. 汇总
+    summary = _build_summary(
+        user_profile, mental_state, state_meta["label"],
+        metrics, alerts, policy_links,
+    )
+
+    # 8. 设备信息嵌入
+    source = "device"
+    if device_info and device_info.get("source") in ("file", "csv", "edf"):
+        source = "file"
+
+    session_id = f"eeg_{user_id}_{int(datetime.now(timezone.utc).timestamp())}"
+    session = EEGSession(
+        session_id=session_id,
+        user_id=str(user_id),
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        duration_seconds=round(len(signals[0]) / sample_rate, 2) if signals else 0,
+        channels=channels,
+        sample_rate=sample_rate,
+        mental_state=mental_state,
+        mental_state_label=state_meta["label"],
+        band_powers=band_powers,
+        avg_band_powers=avg_powers,
+        metrics=metrics,
+        alerts=alerts,
+        policy_links=policy_links,
+        summary=summary,
+        waveform=waveform,
+    )
+
+    # 附加设备信息到结果（通过 to_dict 时会包含）
+    session.device_info = device_info or {}
+    session.source = source
+    return session
 
 
 def realtime_stream(

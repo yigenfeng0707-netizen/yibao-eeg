@@ -452,3 +452,65 @@ export async function getEEGPolicyLinks(
   );
   return data;
 }
+
+// ---- 真实 EEG 设备接入（LSL / 文件导入） ----
+
+/** LSL EEG 设备连接状态 */
+export interface EEGDeviceStatus {
+  connected: boolean;
+  stream_count: number;
+  streams: Array<{
+    name: string;
+    type: string;
+    channel_count: number;
+    nominal_srate: number;
+    source_id?: string;
+  }>;
+  pylsl_installed: boolean;
+  message: string;
+}
+
+/** 检查 LSL EEG 设备连接状态 */
+export async function checkEEGDevice(): Promise<EEGDeviceStatus | null> {
+  return apiFetch<EEGDeviceStatus>(`/api/eeg/device/check`);
+}
+
+/** 从真实 EEG 设备（LSL 流）发起采集会话 */
+export async function createEEGSessionFromDevice(
+  userId: string,
+  durationSeconds: number = 4,
+  mentalState: string = "auto",
+): Promise<EEGSession | null> {
+  const data = await apiFetch<EEGSession>(
+    `/api/eeg/${userId}/session-device?duration_seconds=${durationSeconds}&mental_state=${encodeURIComponent(mentalState)}`,
+    { method: "POST" },
+  );
+  return data;
+}
+
+/** 导入 EEG 文件（CSV/EDF/TXT）并分析 */
+export async function importEEGFile(
+  userId: string,
+  file: File,
+  sampleRate: number = 256,
+  mentalState: string = "auto",
+): Promise<EEGSession | null> {
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch(
+      `${API_BASE}/api/eeg/${userId}/import?sample_rate=${sampleRate}&mental_state=${encodeURIComponent(mentalState)}`,
+      {
+        method: "POST",
+        body: form,
+        signal: AbortSignal.timeout(120000),
+      },
+    );
+    if (!res.ok) return null;
+    const contentType = res.headers.get("content-type") || "";
+    if (!contentType.includes("application/json")) return null;
+    return (await res.json()) as EEGSession;
+  } catch {
+    return null;
+  }
+}
